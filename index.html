@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>自動撮影アシスタント</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+  <style>
+    body { font-family: sans-serif; text-align: center; background: #121212; color: #fff; margin: 0; padding: 20px; }
+    #video-container { position: relative; width: 100%; max-width: 400px; margin: 0 auto; }
+    video { width: 100%; border-radius: 12px; background: #000; }
+    #status { font-size: 1.2rem; font-weight: bold; margin: 15px 0; color: #00e676; min-height: 2em; }
+    button { padding: 15px 30px; font-size: 1.2rem; font-weight: bold; background: #007bff; color: white; border: none; border-radius: 30px; margin-bottom: 15px; }
+    #gallery { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 15px; }
+    #gallery img { width: 80px; height: 100px; object-fit: cover; border-radius: 6px; border: 2px solid #fff; }
+  </style>
+</head>
+<body>
+
+  <h2>撮影アシスタント</h2>
+  <button id="start-btn">撮影スタート</button>
+  <div id="status">「撮影スタート」を押してください</div>
+
+  <div id="video-container">
+    <video id="webcam" playsinline></video>
+  </div>
+
+  <h3>撮影結果</h3>
+  <div id="gallery"></div>
+
+  <script>
+    const steps = [
+      { id: 'FRONT', name: '正面', guide: '正面を向いてください' },
+      { id: 'RIGHT', name: '右向き', guide: '右を向いてください' },
+      { id: 'BACK',  name: '後ろ姿', guide: '後ろを向いてください' },
+      { id: 'LEFT',  name: '左向き', guide: '左を向いてください' }
+    ];
+
+    let currentStep = 0;
+    let holdStartTime = null;
+    let lastSpokenText = "";
+    let lastSpokenTime = 0;
+    let isRunning = false;
+
+    const videoElement = document.getElementById('webcam');
+    const statusEl = document.getElementById('status');
+    const startBtn = document.getElementById('start-btn');
+    const gallery = document.getElementById('gallery');
+
+    // 音声読み上げ（連続発声を防止）
+    function speak(text) {
+      const now = Date.now();
+      if (text === lastSpokenText && (now - lastSpokenTime) < 3000) return;
+      lastSpokenText = text;
+      lastSpokenTime = now;
+      window.speechSynthesis.cancel();
+      const uttr = new SpeechSynthesisUtterance(text);
+      uttr.lang = 'ja-JP';
+      window.speechSynthesis.speak(uttr);
+    }
+
+    // 画像キャプチャ処理
+    function captureImage() {
+      const canvas = document.createElement('canvas');
+      canvas.width = videoElement.videoWidth;
+      canvas.height = videoElement.videoHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(videoElement, 0, 0, canvas.width, canvas.height);
+
+      const img = document.createElement('img');
+      img.src = canvas.toDataURL('image/jpeg');
+      gallery.appendChild(img);
+    }
+
+    // FaceMesh検出イベント
+    function onResults(results) {
+      if (!isRunning || currentStep >= steps.length) return;
+
+      const step = steps[currentStep];
+      const hasFace = results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0;
+
+      // 「後ろ向き」ステップの特別判定（顔が映らなくなったら後ろ向きと判定）
+      if (step.id === 'BACK') {
+        if (!hasFace) {
+          checkHoldAndCapture("そのまま静止してください", "後ろ姿を撮影しました");
+        } else {
+          holdStartTime = null;
+          speak("後ろを向いてください");
+        }
+        return;
+      }
+
+      if (!hasFace) {
+        holdStartTime = null;
+        speak("カメラに顔を向けてください");
+        return;
+      }
+
+      const landmarks = results.multiFaceLandmarks[0];
+      const nose = landmarks[1];
+      const leftCheek = landmarks[234];
+      const rightCheek = landmarks[454];
+
+      // 距離（顔の横幅）の判定
+      const faceWidth = Math.abs(rightCheek.x - leftCheek.x);
+      if (faceWidth < 0.20) {
+        holdStartTime = null;
+        speak("もう少し近づいてください");
+        return;
+      } else if (faceWidth > 0.50) {
+        holdStartTime = null;
+        speak("もう少し離れてください");
+        return;
+      }
+
+      // 向き（左右の頬と鼻の位置関係）の判定
+      const distLeft = Math.abs(nose.x - leftCheek.x);
+      const distRight = Math.abs(nose.x - rightCheek.x);
+      const yawRatio = distLeft / (distRight + 0.0001);
+
+      let isCorrectPose = false;
+
+      if (step.id === 'FRONT' && yawRatio > 0.5 && yawRatio < 2.0) {
+        isCorrectPose = true;
+      } else if (step.id === 'RIGHT' && yawRatio <= 0.4) {
+        isCorrectPose = true;
+      } else if (step.id === 'LEFT' && yawRatio >= 2.5) {
+        isCorrectPose = true;
+      }
+
+      if (isCorrectPose) {
+        checkHoldAndCapture("そのまま静止してください", `${step.name}を撮影しました`);
+      } else {
+        holdStartTime = null;
+        speak(step.guide);
+      }
+    }
+
+    // 静止カウントダウンと撮影
+    function checkHoldAndCapture(holdingMsg, successMsg) {
+      statusEl.innerText = `${steps[currentStep].name} 検出中...`;
+      if (!holdStartTime) {
+        holdStartTime = Date.now();
+        speak(holdingMsg);
+      } else if (Date.now() - holdStartTime > 1500) { // 1.5秒キープで撮影
+        captureImage();
+        speak(successMsg);
+        holdStartTime = null;
+        currentStep++;
+
+        if (currentStep < steps.length) {
+          setTimeout(() => speak(steps[currentStep].guide), 2000);
+        } else {
+          statusEl.innerText = "全角度の撮影が完了しました！";
+          speak("すべての撮影が完了しました。お疲れ様でした。");
+          isRunning = false;
+        }
+      }
+    }
+
+    // MediaPipe & カメラの初期化
+    const faceMesh = new FaceMesh({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+    });
+    faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: false, minDetectionConfidence: 0.5 });
+    faceMesh.onResults(onResults);
+
+    startBtn.addEventListener('click', async () => {
+      currentStep = 0;
+      gallery.innerHTML = '';
+      isRunning = true;
+      startBtn.style.display = 'none';
+
+      const camera = new Camera(videoElement, {
+        onFrame: async () => {
+          if (isRunning) await faceMesh.send({ image: videoElement });
+        },
+        facingMode: 'environment', // 外カメラを指定
+        width: 640,
+        height: 480
+      });
+      camera.start();
+      speak("撮影を開始します。正面を向いてください");
+    });
+  </script>
+</body>
+</html>
